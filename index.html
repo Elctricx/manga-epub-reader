@@ -24,7 +24,9 @@
       /* 性能优先：无 backdrop-filter、无 3D 翻页、无底部缩略图条
          （只有拖进度条时浮出的单页预览小窗，复用页面缓存的图片）。
          面板用实色，动画只有短时 opacity/transform，书本舞台几何翻页时固定，
-         只有页面在动。深/浅两套颜色全走变量，data-theme 切换。 */
+         只有页面在动。进书/退书时封面克隆成飞行元素，弹簧曲线放大到
+         阅读区中央 / 缩回书架上封面的原位置，末尾带回弹。
+         深/浅两套颜色全走变量，data-theme 切换。 */
       * { box-sizing: border-box; }
       html, body { height: 100%; }
       :root {
@@ -181,6 +183,23 @@
       }
       body.hide-top header, body.hide-top #pagePill { opacity: 0; transform: translateY(-10px); pointer-events: none; }
       body.hide-bottom footer { opacity: 0; transform: translateY(12px); pointer-events: none; }
+      /* 进书/退书动画期间：工具栏先收起、舞台略缩小淡出，
+         揭开时舞台带一点过冲回弹（cubic-bezier 的 y 超过 1） */
+      body.hero-ui-hidden header, body.hero-ui-hidden #pagePill { opacity: 0; transform: translateY(-10px); pointer-events: none; }
+      body.hero-ui-hidden footer { opacity: 0; transform: translateY(12px); pointer-events: none; }
+      body.hero-stage-hidden main { opacity: 0; transform: scale(.965); }
+      /* 封面飞行元素与它身后的纯色幕布：幕布盖住书架/阅读页的切换，
+         克隆封面在幕布上沿弧线放大或缩回原位 */
+      .hero-backdrop {
+        position: fixed; inset: 0; z-index: 44; background: var(--bg);
+        opacity: 0; pointer-events: auto; will-change: opacity;
+      }
+      .hero-clone {
+        position: fixed; z-index: 45; margin: 0; pointer-events: none;
+        transform-origin: center center; will-change: transform, opacity;
+        object-fit: cover;
+      }
+      .hero-source-hidden { opacity: 0 !important; }
       #pagePill {
         position: fixed; top: calc(68px + env(safe-area-inset-top, 0px)); right: 18px; z-index: 19;
         padding: 6px 13px; border-radius: 999px; font-size: 13px; font-weight: 600;
@@ -227,7 +246,10 @@
       .menu-option.selected .menu-check { visibility: visible; }
 
       /* ---------- 阅读区 ---------- */
-      main { flex: 1 1 auto; min-height: 0; display: flex; position: relative; }
+      main {
+        flex: 1 1 auto; min-height: 0; display: flex; position: relative;
+        transition: opacity .24s ease, transform .42s cubic-bezier(.22,1.32,.32,1);
+      }
       #pageView {
         position: relative;
         flex: 1 1 auto; min-width: 0; min-height: 0; overflow: hidden;
@@ -571,7 +593,8 @@
       .lib-section-empty { padding: 26px 4px 10px; font-size: 14.5px; line-height: 1.75; color: var(--dim); }
 
       @media (prefers-reduced-motion: reduce) {
-        header, footer, #pagePill, #toast, #scrubBubble { transition: none; }
+        header, footer, #pagePill, #toast, #scrubBubble, main { transition: none; }
+        .hero-backdrop, .hero-clone { display: none; }
         .spread.fade { animation: none; }
         .spread.slide-anim { transition: none; }
         .spinner, .scrub-spinner { animation-duration: 2.4s; }
@@ -837,6 +860,9 @@
          - 画质增强三档（关/弱/强，默认关）：WebGL 着色器只处理进入
            可视区的页，结果缓存成 canvas 占原图位置，动画不逐帧重算；
            下一跨页随预加载预热。WebGL 不可用时回退 CSS 滤镜近似。
+         - 进书/退书：封面克隆飞行，欠阻尼弹簧曲线（位置与缩放各一条）
+           沿微弧放大到阅读区中央 / 缩回书架封面原位，落地带回弹；
+           加载在幕布后进行，失败封面飞回原位，减弱动态时直接切换。
          - 缓存上限 12 页，预加载只有下一跨页；横/竖长带只渲染可视区附近。
          - 书架/进度存 IndexedDB + localStorage 兜底（兜底不存封面大图，
            翻页保存进度不再反复序列化整座书架）。 */
@@ -892,6 +918,11 @@
       var vWheelTarget = null; /* 触控板连续竖滚的目标位置，rAF 平滑追赶 */
       var library = [], librarySection = "home", libraryQuery = "";
       var pendingReopenMeta = null;
+      /* 进书/退书封面飞行：heroBusy 期间不接受新的开/关书操作，
+         libraryScrollTop 记住离开书架时的滚动位置，退书时封面才能
+         缩回原来那个位置；lastHeroSource 记下是从哪张卡进的书
+         （主页上同一本书在继续阅读和书架各有一张卡） */
+      var heroBusy = false, libraryScrollTop = 0, lastHeroSource = null;
       var navGen = 0, lastRenderAt = 0, preloadTimer = null;
       var scrubbing = false;
 
@@ -1592,11 +1623,11 @@
           return item;
         }
         menuItem(isInProgress(meta) ? "继续阅读" : "打开", "", function () {
-          closeCardMenus(); openFromLibrary(meta);
+          closeCardMenus(); openFromLibrary(meta, null, card);
         });
         if ((meta.page || 0) > 0) {
           menuItem("从头开始", "", function () {
-            closeCardMenus(); openFromLibrary(meta, { startPage: 0 });
+            closeCardMenus(); openFromLibrary(meta, { startPage: 0 }, card);
           });
         }
         menuItem("从书架移除", "danger", function (item) {
@@ -1625,9 +1656,9 @@
         card.setAttribute("role", "button");
         card.tabIndex = 0;
         card.setAttribute("data-book-id", meta.id);
-        card.addEventListener("click", function () { openFromLibrary(meta); });
+        card.addEventListener("click", function () { openFromLibrary(meta, null, card); });
         card.addEventListener("keydown", function (e) {
-          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openFromLibrary(meta); }
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openFromLibrary(meta, null, card); }
         });
       }
       function metaLine(meta) {
@@ -1927,14 +1958,24 @@
             page: currentPage, fromLibrary: !!opts.fromLibrary,
             keepProgress: false, announce: !opts.fromLibrary
           }).catch(function () {});
+          /* 当前页已经在幕布后渲染好，揭开封面飞行、露出书页 */
+          if (opts.hero) await finishHeroEnter(opts.hero);
+          return true;
         } catch (e) {
           hideLoading();
           showToast("打开失败：" + (e && e.message ? e.message : "这个文件可能不是有效的 EPUB。"), true);
+          return false;
         }
       }
 
-      async function openFromLibrary(meta, opts) {
+      async function openFromLibrary(meta, opts, sourceCard) {
         opts = opts || {};
+        if (heroBusy) return;
+        var found = sourceCard
+          ? { card: sourceCard, cover: sourceCard.querySelector(".book-cover,.continue-cover"),
+              kind: sourceCard.classList.contains("continue-card") ? "continue" : "book" }
+          : findCoverCard(meta.id, null);
+        if (found) lastHeroSource = { id: meta.id, kind: found.kind };
         if (meta.needsFile && !(book && book.id === meta.id && renderedStart >= 0)) {
           pendingReopenMeta = meta;
           showToast("《" + meta.title + "》的条目在书架上，整本文件没存进浏览器" +
@@ -1943,14 +1984,19 @@
           els.fileInput.click();
           return;
         }
+        /* 点下封面的瞬间就起飞，加载在幕布后进行；失败再飞回原位 */
+        libraryScrollTop = els.libraryMain.scrollTop;
+        var hero = startHeroEnter(meta, found ? found.cover : null, found ? found.kind : null);
         if (book && book.id === meta.id && renderedStart >= 0) {
           showReader();
           if (typeof opts.startPage === "number" && alignStart(opts.startPage) !== currentPage) {
             goTo(opts.startPage);
           }
+          await finishHeroEnter(hero);
           return;
         }
-        showLoading("正在打开《" + meta.title + "》…");
+        /* 延迟出加载提示：快开时封面飞行本身就是反馈，不闪提示框 */
+        showLoadingDelayed("正在打开《" + meta.title + "》…");
         var blob = null;
         try {
           blob = await idbRequest("blobs", "readonly", function (st) { return st.get(meta.id); });
@@ -1964,6 +2010,7 @@
           pendingReopenMeta = meta;
           showToast("《" + meta.title + "》的条目还在书架上，但文件找不到了（" + meta.storeError +
             "）。再点一次这本书，重新选择 EPUB 文件即可从第 " + ((meta.page || 0) + 1) + " 页续读。", true);
+          await rollbackHeroEnter(hero);
           return;
         }
         var file = blob;
@@ -1971,11 +2018,12 @@
           try { file = new File([blob], meta.fileName || (meta.title + ".epub")); }
           catch (e) { file = blob; }
         }
-        await openFile(file, {
-          fromLibrary: true,
+        var ok = await openFile(file, {
+          fromLibrary: true, hero: hero,
           startPage: typeof opts.startPage === "number" ? opts.startPage
             : (typeof meta.page === "number" ? meta.page : null)
         });
+        if (!ok) await rollbackHeroEnter(hero);
       }
 
       async function deleteFromLibrary(meta) {
@@ -1990,17 +2038,327 @@
         showToast("已把《" + meta.title + "》从书架移除。");
       }
 
-      function handleFiles(files) {
-        if (!files || !files.length) return;
+      async function handleFiles(files) {
+        if (!files || !files.length || heroBusy) return;
         if (pendingReopenMeta) {
           var meta = pendingReopenMeta;
           pendingReopenMeta = null;
-          openFile(files[0], { startPage: typeof meta.page === "number" ? meta.page : null });
+          /* 重新选文件续读也从书架上那张封面起飞 */
+          libraryScrollTop = els.libraryMain.scrollTop;
+          var found = findCoverCard(meta.id,
+            lastHeroSource && lastHeroSource.id === meta.id ? lastHeroSource.kind : null);
+          var hero = startHeroEnter(meta, found ? found.cover : null, found ? found.kind : null);
+          var ok = await openFile(files[0], {
+            hero: hero,
+            startPage: typeof meta.page === "number" ? meta.page : null
+          });
+          if (!ok) await rollbackHeroEnter(hero);
           return;
         }
         if (inLibrary()) { addFilesToLibrary(files); return; }
         if (files.length === 1) openFile(files[0]);
         else addFilesToLibrary(files);
+      }
+
+      /* ---------- 进书 / 退书：封面飞行（弹簧非线性 + 落地回弹） ----------
+         点封面时把封面克隆成固定定位的飞行元素，沿一条微弧路径
+         放大到阅读区中央（高度与书页一致，双页时正好占半幅），
+         书在幕布后加载渲染，好了再交叉淡出露出书页；退出时反过来，
+         封面在中央浮现，缩回书架上那张封面的原位置。
+         运动不用线性/普通 ease：位置和缩放各走一条欠阻尼弹簧曲线
+         （阶跃响应采样成关键帧），冲过目标一点再弹回来落定，
+         缩放的回弹比位置更明显，落地有一下轻轻的“沉”感。
+         减弱动态效果开启时整套跳过，直接切换。 */
+      function heroWait(ms) {
+        return new Promise(function (resolve) { setTimeout(resolve, ms); });
+      }
+      function heroAnimDone(anim) {
+        return anim && anim.finished
+          ? anim.finished.catch(function () {})
+          : Promise.resolve();
+      }
+      /* 欠阻尼弹簧阶跃响应：t 为 0..1 归一化时间，zeta 越小回弹越大。
+         最后 15% 把残余振荡平滑收敛到 1，落地严丝合缝不跳帧 */
+      function heroSpring(t, zeta, wn) {
+        if (t <= 0) return 0;
+        if (t >= 1) return 1;
+        var root = Math.sqrt(1 - zeta * zeta);
+        var wd = wn * root;
+        var p = 1 - Math.exp(-zeta * wn * t) *
+          (Math.cos(wd * t) + (zeta / root) * Math.sin(wd * t));
+        if (t > 0.85) {
+          var u = (t - 0.85) / 0.15;
+          p += (1 - p) * (u * u * (3 - 2 * u));
+        }
+        return p;
+      }
+      function heroRectOf(rect) {
+        return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+      }
+      /* 阅读区中央的目标框：封面放大到与书页同高（略上移 9px 让出底栏，
+         与舞台/长带的居中方式一致） */
+      function heroCenterRect() {
+        var vw = window.innerWidth, vh = window.innerHeight;
+        var narrow = vw <= 680;
+        var availW = Math.max(vw - (narrow ? 16 : 32), 160);
+        var availH = Math.max(vh - (narrow ? 134 : 150), 160);
+        var ratio = viewMode === "double" ? 1.42 : 0.71;
+        var h = Math.min(availW / ratio, availH) * (bookScale[viewMode] || 1);
+        h = Math.min(h, vh * 0.94);
+        var w = h * 0.71;
+        if (w > vw * 0.92) { w = vw * 0.92; h = w / 0.71; }
+        return { left: vw / 2 - w / 2, top: vh / 2 - 9 - h / 2, width: w, height: h };
+      }
+      /* 克隆元素以 base 框定位，从 from 框飞到 to 框：
+         transform 的平移/缩放由两条弹簧分别驱动，路径再叠一段
+         垂直于飞行方向的弧线和一点点倾斜，首尾精确落在目标上 */
+      function heroKeyframes(base, from, to, opt) {
+        var baseCx = base.left + base.width / 2, baseCy = base.top + base.height / 2;
+        var sx = from.left + from.width / 2 - baseCx;
+        var sy = from.top + from.height / 2 - baseCy;
+        var ex = to.left + to.width / 2 - baseCx;
+        var ey = to.top + to.height / 2 - baseCy;
+        var ss = from.width / base.width, es = to.width / base.width;
+        var travelX = ex - sx, travelY = ey - sy;
+        var dist = Math.hypot(travelX, travelY);
+        var arcX = 0, arcY = 0;
+        if (dist > 24) {
+          var px = -travelY / dist, py = travelX / dist;
+          if (py > 0) { px = -px; py = -py; } /* 弧线始终向上弯 */
+          var arc = Math.min(34, dist * 0.07);
+          arcX = px * arc; arcY = py * arc;
+        }
+        var rot = (travelX >= 0 ? -1 : 1) * 1.1;
+        var light = document.documentElement.getAttribute("data-theme") === "light";
+        /* 缩放在对数空间插值（放大/缩小体感均匀），且回弹幅度封顶：
+           无论封面离多远、缩放倍数多大，冲过头的量都只在十几像素 /
+           百分之几的量级，是“轻轻弹一下”而不是飞过头 */
+        var logRatio = Math.log(es / ss);
+        var scaleOverDamp = Math.min(1, 0.9 / Math.max(Math.abs(logRatio), 0.001));
+        var posOverDamp = Math.min(1, 16 / Math.max(dist * 0.04, 1));
+        var frames = [], samples = 32;
+        for (var i = 0; i <= samples; i++) {
+          var t = i / samples;
+          var pp = heroSpring(t, opt.zetaPos, opt.wn);
+          var ps = heroSpring(t, opt.zetaScale, opt.wn);
+          if (pp > 1) pp = 1 + (pp - 1) * posOverDamp;
+          if (ps > 1) ps = 1 + (ps - 1) * scaleOverDamp;
+          var bow = Math.sin(Math.PI * t);
+          var x = sx + travelX * pp + arcX * bow;
+          var y = sy + travelY * pp + arcY * bow;
+          var scale = ss * Math.exp(logRatio * ps);
+          var visualH = base.height * scale;
+          var shadowY = clamp(10 + visualH * 0.035, 8, 38);
+          var shadowBlur = clamp(22 + visualH * 0.075, 16, 76);
+          var alpha = light
+            ? clamp(0.16 + visualH * 0.00035, 0.16, 0.34)
+            : clamp(0.34 + visualH * 0.0003, 0.34, 0.52);
+          frames.push({
+            transform: "translate3d(" + x.toFixed(2) + "px," + y.toFixed(2) +
+              "px,0) rotate(" + (rot * bow).toFixed(3) + "deg) scale(" +
+              scale.toFixed(4) + ")",
+            boxShadow: "0 " + shadowY.toFixed(1) + "px " + shadowBlur.toFixed(1) +
+              "px rgba(0,0,0," + alpha.toFixed(3) + ")",
+            offset: t
+          });
+        }
+        return frames;
+      }
+      function makeHeroBackdrop() {
+        var backdrop = el("div", "hero-backdrop");
+        backdrop.setAttribute("aria-hidden", "true");
+        document.body.appendChild(backdrop);
+        return backdrop;
+      }
+      function makeHeroClone(templateEl, rect) {
+        var clone = templateEl.cloneNode(true);
+        clone.removeAttribute("id");
+        clone.setAttribute("aria-hidden", "true");
+        if (clone.tagName === "IMG") clone.alt = "";
+        clone.classList.add("hero-clone");
+        clone.style.left = rect.left + "px";
+        clone.style.top = rect.top + "px";
+        clone.style.width = rect.width + "px";
+        clone.style.height = rect.height + "px";
+        clone.style.aspectRatio = "auto";
+        document.body.appendChild(clone);
+        return clone;
+      }
+      /* 主页上同一本书有两张卡：优先进书时点的那张（kind 相同），
+         其次选当前看得见的那张 */
+      function findCoverCard(id, preferKind) {
+        var cards = els.libraryMain.querySelectorAll("[data-book-id]");
+        var matches = [];
+        for (var i = 0; i < cards.length; i++) {
+          if (cards[i].getAttribute("data-book-id") !== id) continue;
+          var cover = cards[i].querySelector(".book-cover,.continue-cover");
+          if (!cover) continue;
+          matches.push({
+            card: cards[i], cover: cover,
+            kind: cards[i].classList.contains("continue-card") ? "continue" : "book"
+          });
+        }
+        if (!matches.length) return null;
+        function visible(m) {
+          var r = m.cover.getBoundingClientRect();
+          return r.bottom > 0 && r.top < window.innerHeight &&
+            r.right > 0 && r.left < window.innerWidth;
+        }
+        var pools = [
+          matches.filter(function (m) { return m.kind === preferKind && visible(m); }),
+          matches.filter(function (m) { return m.kind === preferKind; }),
+          matches.filter(visible),
+          matches
+        ];
+        for (var j = 0; j < pools.length; j++) {
+          if (pools[j].length) return pools[j][0];
+        }
+        return matches[0];
+      }
+      function heroCleanup(hero) {
+        if (hero.clone) hero.clone.remove();
+        if (hero.backdrop) hero.backdrop.remove();
+        if (hero.sourceEl) hero.sourceEl.classList.remove("hero-source-hidden");
+        document.body.classList.remove("hero-ui-hidden", "hero-stage-hidden");
+        heroBusy = false;
+      }
+      function startHeroEnter(meta, coverEl, kind) {
+        if (heroBusy || reducedMotion() || !coverEl || !inLibrary() ||
+            !coverEl.animate) return null;
+        var rect = heroRectOf(coverEl.getBoundingClientRect());
+        if (rect.width < 10 || rect.height < 10) return null;
+        heroBusy = true;
+        var backdrop = makeHeroBackdrop();
+        backdrop.animate([{ opacity: 0 }, { opacity: 1 }],
+          { duration: 340, easing: "ease-out", fill: "forwards" });
+        var clone = makeHeroClone(coverEl, rect);
+        coverEl.classList.add("hero-source-hidden");
+        document.body.classList.add("hero-ui-hidden", "hero-stage-hidden");
+        var center = heroCenterRect();
+        var anim = clone.animate(
+          heroKeyframes(rect, rect, center,
+            { zetaPos: 0.72, zetaScale: 0.64, wn: 6.4 }),
+          { duration: 560, easing: "linear", fill: "forwards" });
+        return {
+          id: meta.id, kind: kind, clone: clone, backdrop: backdrop,
+          sourceEl: coverEl, fromRect: rect, centerRect: center, anim: anim
+        };
+      }
+      async function finishHeroEnter(hero) {
+        if (!hero) return;
+        await heroAnimDone(hero.anim);
+        /* 舞台带回弹地浮现，封面与幕布交叉淡出 */
+        document.body.classList.remove("hero-stage-hidden", "hero-ui-hidden");
+        showChrome();
+        scheduleHideChrome(2600);
+        hero.clone.animate([{ opacity: 1 }, { opacity: 0 }],
+          { duration: 260, easing: "ease-out", fill: "forwards" });
+        hero.backdrop.animate([{ opacity: 1 }, { opacity: 0 }],
+          { duration: 320, easing: "ease-out", fill: "forwards" });
+        await heroWait(340);
+        heroCleanup(hero);
+      }
+      /* 打开失败：封面从当前位置飞回书架原位，落地同样带回弹 */
+      async function rollbackHeroEnter(hero) {
+        if (!hero) return;
+        var current = heroRectOf(hero.clone.getBoundingClientRect());
+        if (hero.anim) hero.anim.cancel();
+        if (!inLibrary()) showLibrary();
+        document.body.classList.remove("hero-ui-hidden", "hero-stage-hidden");
+        var found = findCoverCard(hero.id, hero.kind);
+        var toRect = found
+          ? heroRectOf(found.cover.getBoundingClientRect()) : hero.fromRect;
+        if (found) found.cover.classList.add("hero-source-hidden");
+        hero.backdrop.animate([{ opacity: 1 }, { opacity: 0 }],
+          { duration: 480, delay: 100, easing: "ease-out", fill: "forwards" });
+        var anim = hero.clone.animate(
+          heroKeyframes(hero.fromRect, current, toRect,
+            { zetaPos: 0.78, zetaScale: 0.66, wn: 6.6 }),
+          { duration: 540, easing: "linear", fill: "forwards" });
+        await heroAnimDone(anim);
+        if (found) found.cover.classList.remove("hero-source-hidden");
+        heroCleanup(hero);
+      }
+      /* 从书里退回主页：书页先交叉淡成封面，书架在幕布后恢复到
+         离开时的滚动位置，再让封面缩回它在书架上的原位置 */
+      async function exitToLibrary() {
+        if (heroBusy) return;
+        if (inLibrary() || !book || reducedMotion() ||
+            !document.body.animate) {
+          showLibrary();
+          return;
+        }
+        heroBusy = true;
+        var meta = findLibraryMeta(book.id);
+        var center = heroCenterRect();
+        var backdrop = makeHeroBackdrop();
+        var clone = makeHeroClone(
+          buildCover(meta || { title: book.title, cover: null }, "book-cover"),
+          center);
+        clone.style.borderRadius = "14px";
+        clone.style.opacity = "0";
+        var hero = { clone: clone, backdrop: backdrop, sourceEl: null };
+        try {
+          stopAutoplay();
+          closeAllPopovers();
+          document.body.classList.add("hero-ui-hidden", "hero-stage-hidden");
+          backdrop.animate([{ opacity: 0 }, { opacity: 1 }],
+            { duration: 240, easing: "ease-out", fill: "forwards" });
+          clone.animate([{ opacity: 0 }, { opacity: 1 }],
+            { duration: 220, easing: "ease-out", fill: "forwards" });
+          await heroWait(260);
+          showLibrary();
+          document.body.classList.remove("hero-ui-hidden", "hero-stage-hidden");
+          var found = findCoverCard(book.id,
+            lastHeroSource && lastHeroSource.id === book.id
+              ? lastHeroSource.kind : null);
+          if (!found) {
+            /* 书架上没有这本书的卡（比如当前分区里不在）：原地缩小淡出 */
+            clone.animate(
+              [{ transform: "scale(1)", opacity: 1 },
+               { transform: "scale(.8)", opacity: 0 }],
+              { duration: 380, easing: "cubic-bezier(.3,.7,.3,1)", fill: "forwards" });
+            backdrop.animate([{ opacity: 1 }, { opacity: 0 }],
+              { duration: 380, easing: "ease-out", fill: "forwards" });
+            await heroWait(400);
+            heroCleanup(hero);
+            return;
+          }
+          var rect = heroRectOf(found.cover.getBoundingClientRect());
+          if (rect.top < 0 || rect.bottom > window.innerHeight ||
+              rect.left < 0 || rect.right > window.innerWidth) {
+            /* 封面不在画面里（进度变化让书架布局挪了位）：
+               先在幕布后把书架滚到封面居中，再量落点 */
+            els.libraryMain.scrollTop +=
+              (rect.top + rect.height / 2) - window.innerHeight / 2;
+            libraryScrollTop = els.libraryMain.scrollTop;
+            rect = heroRectOf(found.cover.getBoundingClientRect());
+          }
+          /* 占位封面的字号/内边距/圆角按落点比例放大，
+             缩到原位时与真封面严丝合缝，不跳一下 */
+          var ratio = center.width / rect.width;
+          var targetStyle = window.getComputedStyle(found.cover);
+          clone.style.borderRadius =
+            (parseFloat(targetStyle.borderTopLeftRadius) || 4) * ratio + "px";
+          if (clone.classList.contains("cover-placeholder")) {
+            clone.style.fontSize =
+              (parseFloat(targetStyle.fontSize) || 18) * ratio + "px";
+            clone.style.padding =
+              (parseFloat(targetStyle.paddingTop) || 18) * ratio + "px";
+          }
+          backdrop.animate([{ opacity: 1 }, { opacity: 0 }],
+            { duration: 480, delay: 150, easing: "ease-out", fill: "forwards" });
+          var anim = clone.animate(
+            heroKeyframes(center, center, rect,
+              { zetaPos: 0.8, zetaScale: 0.66, wn: 6.6 }),
+            { duration: 620, easing: "linear", fill: "forwards" });
+          await heroAnimDone(anim);
+          heroCleanup(hero);
+          try { found.card.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
+        } catch (e) {
+          if (!inLibrary()) showLibrary();
+          heroCleanup(hero);
+        }
       }
 
       /* ---------- 视图切换 ---------- */
@@ -2018,7 +2376,9 @@
         document.body.classList.remove("hide-top", "hide-bottom");
         document.title = "EPUB 阅读器";
         renderLibrary();
-        els.libraryMain.scrollTop = 0;
+        /* 指定分区（添加完书回主页）从头看；从书里退出则回到离开
+           书架时的滚动位置，封面飞行才能缩回原来的地方 */
+        els.libraryMain.scrollTop = section ? 0 : (libraryScrollTop || 0);
       }
       function showReader() {
         document.body.classList.remove("in-library");
@@ -4167,7 +4527,7 @@
             return;
           }
           closeCardMenus();
-          if (!inLibrary()) showLibrary();
+          if (!inLibrary()) exitToLibrary();
           return;
         }
         if (typing || inLibrary() || !book) return;
@@ -4213,7 +4573,7 @@
         pendingReopenMeta = null;
         els.fileInput.click();
       });
-      els.homeBtn.addEventListener("click", function () { showLibrary(); });
+      els.homeBtn.addEventListener("click", function () { exitToLibrary(); });
       els.fileInput.addEventListener("change", function () {
         var files = Array.from(els.fileInput.files || []);
         els.fileInput.value = "";
