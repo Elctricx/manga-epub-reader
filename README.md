@@ -20,4 +20,6 @@
 
 **Windows 版**：到 [Releases](https://github.com/Elctricx/manga-epub-reader/releases) 下载 v1.0，解压双击 exe，免安装。未签名，SmartScreen 拦截时点「更多信息」→「仍要运行」。
 
+**Mac 版**：到 [Releases](https://github.com/Elctricx/manga-epub-reader/releases) 下载 v1.0，解压后把「漫画EPUB阅读器.app」拖入「应用程序」文件夹。未签名，首次打开若被拦截，在终端运行 `xattr -dr com.apple.quarantine "/Applications/漫画EPUB阅读器.app"` 后再打开。
+
 所有数据只存在本地，不联网、不上传。

@@ -4115,11 +4115,22 @@
          滑动；单页/竖向一行一页/横向一屏一页合上本就居中，
          行为不变。曲线时长一律不变，只换几何落点 */
       function heroIsDouble() { return displayDouble(); }
-      /* 合上的整本书居中时的占地：与合上位置同宽高同高低，
-         只是整本挪到屏幕正中间（双页即左移半页宽） */
+      /* 合上的整本书居中时的占地：与合上位置同宽高，整本挪到
+         屏幕正中间。横向双页即左移半页宽；竖向一行双页自由停
+         在两行之间时合上位置还纵向偏着（最近一行被分数位置
+         顶上/压下大半行），居中目标的高低必须按模式的舞台
+         中轴算（卷轴/长带 vh/2-9、普通舞台 vh/2-26，同
+         heroClosedRect 预测），不能沿用 closed.top——旧版只
+         补横向，退书滑完书心横向居中、纵向还停在偏着的那行，
+         看着就是平移到中间不居中。双页/横向双页合上位置本就
+         在中轴上，目标与旧版逐像素一致；进书飞行落点同走
+         这里，合上的书进出都停在正中间 */
       function heroCenteredRect(closed) {
+        var cy = window.innerHeight / 2 -
+          ((viewMode === "scroll" || pageEffect === "flow") ? 9 : 26);
         return { left: window.innerWidth / 2 - closed.width / 2,
-          top: closed.top, width: closed.width, height: closed.height };
+          top: cy - closed.height / 2,
+          width: closed.width, height: closed.height };
       }
       /* 退书时序：非双页合拢尾部直接与回飞重叠（旧节奏）；
          双页先合拢、整本滑到正中间、回飞在滑动尾部 40ms
@@ -5300,12 +5311,19 @@
         var total = timing.total, flightStart = timing.flightStart;
         var double = heroIsDouble();
         /* 回飞弹簧的起点是居中位置；合书期间书盖还在右半幅，
-           差值 slideDx0 随滑动进度衰减到零叠加在弹簧位置上：
-           合书时合成位置严丝合缝在 closed，滑完正好居中，
-           随后弹簧接管回飞。非双页差值为零，逐帧同旧版 */
+           差值 slideDx0/slideDy0 随滑动进度衰减到零叠加在弹簧
+           位置上：合书时合成位置严丝合缝在 closed，滑完书心
+           双轴正好居中，随后弹簧接管回飞。slideDy0 只在竖向
+           一行双页自由停偏行时非零（合上位置纵向偏离中轴，
+           滑动斜着把整本带回正中间）；双页/横向双页纵向本就
+           居中、非双页差值全零，逐帧同旧版。曲线/时长不变，
+           纵向与横向共用同一条滑动进度 */
         var centered = double ? heroCenteredRect(closed) : closed;
         var slideDx0 = double
           ? closed.left + closed.width / 2 - window.innerWidth / 2 : 0;
+        var slideDy0 = double
+          ? closed.top + closed.height / 2 -
+            (centered.top + centered.height / 2) : 0;
         /* settleFromPeak：落地回弹从过冲峰值起完整回落归零，
            不在最后 84ms 被硬收敛吸回原位（见 heroSpring） */
         var p = heroFlightParams(closed, centered, toRect,
@@ -5363,9 +5381,10 @@
           var theta = -138 * (1 - heroEaseInOut(c));
           var ft = clamp((ms - flightStart) / HERO_EXIT_FLIGHT, 0, 1);
           var s = heroFlightSample(p, ft);
-          if (slideDx0 !== 0) {
+          if (slideDx0 !== 0 || slideDy0 !== 0) {
             var slideP = heroSmooth(timing.slideStart, timing.slideEnd, ms);
-            s = { x: s.x + slideDx0 * (1 - slideP), y: s.y,
+            s = { x: s.x + slideDx0 * (1 - slideP),
+              y: s.y + slideDy0 * (1 - slideP),
               scale: s.scale, rot: s.rot, progress: s.progress };
           }
           if (driftX !== 0 || driftY !== 0) {
